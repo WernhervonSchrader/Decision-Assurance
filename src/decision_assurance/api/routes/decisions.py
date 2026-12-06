@@ -225,9 +225,7 @@ def transition(
     guarded_save = getattr(_repository(request), "save_guarded_approval", None)
     review_ref = request.headers.get("X-DA-Review-Ref")
     if review_ref is not None and (
-        transition_request.target != "APPROVED"
-        or guarded_save is None
-        or not re.fullmatch(r"[a-f0-9]{32}", review_ref)
+        transition_request.target != "APPROVED" or not re.fullmatch(r"[a-f0-9]{32}", review_ref)
     ):
         raise ApiError(422, "INVALID_REQUEST")
     if transition_request.target == "APPROVED":
@@ -320,7 +318,8 @@ def transition(
     )
     idempotency = _idempotency_write(identity, key, operation, digest, 200, updated)
     if review_ref is not None:
-        assert guarded_save is not None
+        if guarded_save is None:
+            raise ApiError(422, "INVALID_REQUEST")
         guarded_save(
             identity.tenant,
             updated,
