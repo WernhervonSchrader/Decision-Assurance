@@ -11,6 +11,10 @@ class DecisionWriteConflict(ValueError):
     """The authorized read snapshot is no longer current; nothing was committed."""
 
 
+class GuardedDecisionConflict(DecisionWriteConflict):
+    """The protected path refused a state change."""
+
+
 class DecisionRepository(Protocol):
     def ready(self) -> bool: ...
     def create_decision(
