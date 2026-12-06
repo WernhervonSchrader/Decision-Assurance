@@ -23,6 +23,7 @@ from ..tenancy import TenantContext
 from ..validation import ContractValidator
 from .postgresql import PostgresDecisionRepository
 from .protocols import GuardedDecisionConflict, IdempotencyWrite
+from .sqlite import IdempotencyConflict
 
 _REASONS = frozenset(
     {
@@ -36,6 +37,7 @@ _REASONS = frozenset(
         "DA_GUARD_REVIEW_CHANGED",
         "DA_GUARD_VERIFIER_REQUIRED",
         "DA_GUARD_INVALID_REVOCATION",
+        "DA_GUARD_TENANT_MISMATCH",
     }
 )
 
@@ -336,6 +338,51 @@ class GuardedPostgresDecisionRepository(PostgresDecisionRepository):
             ).fetchone()
             return cast(str, row["review_ref"]) if row is not None else None
 
+    def get_idempotency(
+        self, tenant: TenantContext, actor_id: str, operation: str, key: str, request_hash: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        prefix, suffix = "decision:transition:", ":APPROVED"
+        if not (operation.startswith(prefix) and operation.endswith(suffix)):
+            return super().get_idempotency(tenant, actor_id, operation, key, request_hash)
+
+        with self._transaction(self._connections, tenant) as connection:
+            row = connection.execute(
+                """
+                SELECT b.decision_id IS NOT NULL AS protected,
+                    i.actor_id, i.request_key, i.request_hash AS intent_hash,
+                    r.review_ref IS NOT NULL AS has_receipt, d.document_json,
+                    cache.request_hash AS cache_hash, cache.status_code, cache.response_json
+                FROM decisions d
+                LEFT JOIN decision_assurance_guard.bound_cases b USING (tenant_id, decision_id)
+                LEFT JOIN decision_assurance_guard.approval_intents i USING (tenant_id, decision_id)
+                LEFT JOIN decision_assurance_guard.approval_receipts r
+                    ON (r.tenant_id, r.decision_id, r.review_ref) =
+                       (i.tenant_id, i.decision_id, i.review_ref)
+                LEFT JOIN idempotency cache ON cache.tenant_id=d.tenant_id
+                    AND (cache.actor_id, cache.operation, cache.idempotency_key) = (%s,%s,%s)
+                WHERE d.tenant_id=%s AND d.decision_id=%s
+                """,
+                (actor_id, operation, key, tenant.tenant_id, operation[len(prefix) : -len(suffix)]),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["protected"]:
+            if row["has_receipt"] and (row["actor_id"], row["request_key"]) == (actor_id, key):
+                if row["intent_hash"] != request_hash:
+                    raise IdempotencyConflict("IDEMPOTENCY_KEY_REUSED")
+                document = cast(dict[str, Any], row["document_json"])
+                if document["status"] != "APPROVED":
+                    raise GuardedDecisionConflict("DA_GUARD_REPLAY_UNPROVEN")
+                return 200, document
+            if row["cache_hash"] is not None:
+                raise GuardedDecisionConflict("DA_GUARD_REPLAY_UNPROVEN")
+            return None
+        if row["cache_hash"] is None:
+            return None
+        if row["cache_hash"] != request_hash:
+            raise IdempotencyConflict("IDEMPOTENCY_KEY_REUSED")
+        return int(row["status_code"]), dict(row["response_json"])
+
     def save_guarded_approval(
         self,
         tenant: TenantContext,
@@ -347,6 +394,7 @@ class GuardedPostgresDecisionRepository(PostgresDecisionRepository):
         expected_document: dict[str, Any],
     ) -> None:
         decision_id = document["decision_id"]
+        approver_id, _, request_key, request_hash, _, _ = idempotency
         with self._transaction(self._approvals, tenant) as connection:
             self._tenant_lock(connection, tenant)
             self._lock_decision(connection, tenant, decision_id)
@@ -369,12 +417,13 @@ class GuardedPostgresDecisionRepository(PostgresDecisionRepository):
             ).fetchone()
             if row is None:
                 raise GuardedDecisionConflict("DA_GUARD_REVIEW_CHANGED")
+            records = self._records(connection, tenant, decision_id)
+            if any(record.validator_id == approver_id for record in records):
+                raise GuardedDecisionConflict("DA_GUARD_APPROVER_IS_VERIFIER")
             _, evaluation = evaluate_decision_file(
                 before,
                 engine=DecisionAssuranceEngine(
-                    evidence_registry=InMemoryEvidenceRegistry(
-                        self._records(connection, tenant, decision_id)
-                    ),
+                    evidence_registry=InMemoryEvidenceRegistry(records),
                     tenant_id=tenant.tenant_id,
                     generator_id=before["created_by"]["id"],
                     clock=lambda: now,
@@ -384,10 +433,11 @@ class GuardedPostgresDecisionRepository(PostgresDecisionRepository):
                 raise GuardedDecisionConflict("DA_GUARD_REVIEW_CHANGED")
             connection.execute(
                 """
-                INSERT INTO decision_assurance_guard.approval_intents (tenant_id, decision_id, review_ref)
-                VALUES (%s,%s,%s)
+                INSERT INTO decision_assurance_guard.approval_intents
+                    (tenant_id, decision_id, review_ref, actor_id, request_key, request_hash)
+                VALUES (%s,%s,%s,%s,%s,%s)
                 """,
-                (tenant.tenant_id, decision_id, review_ref),
+                (tenant.tenant_id, decision_id, review_ref, approver_id, request_key, request_hash),
             )
             self._write_result(connection, tenant, document, None, events, idempotency, before)
 

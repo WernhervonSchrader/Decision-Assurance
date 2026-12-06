@@ -56,6 +56,20 @@ CREATE FUNCTION guard_test.request_immediate(t text, p text) RETURNS boolean
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
     SELECT EXISTS (SELECT FROM guard_test.controls WHERE tenant_id=t AND phase=p)
 $$;
+CREATE FUNCTION guard_test.invalidate_tenant() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF NOT pg_has_role(session_user, 'decision_assurance_guard_approver', 'MEMBER') THEN
+        RETURN NEW;
+    END IF;
+    IF guard_test.request_immediate(NEW.tenant_id, 'tenant_missing') THEN
+        PERFORM set_config('decision_assurance.tenant_id', '', true);
+    ELSIF guard_test.request_immediate(NEW.tenant_id, 'tenant_mismatch') THEN
+        PERFORM set_config('decision_assurance.tenant_id', 'test-wrong-tenant', true);
+    END IF;
+    RETURN NEW;
+END
+$$;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA guard_test FROM PUBLIC;
 GRANT USAGE ON SCHEMA guard_test TO decision_assurance_guard_approver;
 GRANT EXECUTE ON FUNCTION guard_test.request_immediate(text, text) TO decision_assurance_guard_approver;
@@ -71,3 +85,6 @@ FOR EACH ROW WHEN (NEW.operation LIKE 'decision:transition:%:APPROVED')
 EXECUTE FUNCTION guard_test.immediate('immediate_pending');
 CREATE TRIGGER test_early_mode BEFORE INSERT ON decision_assurance_guard.approval_intents
 FOR EACH ROW EXECUTE FUNCTION guard_test.immediate('immediate_mode');
+CREATE TRIGGER test_change_tenant_after_staging AFTER INSERT ON public.idempotency
+FOR EACH ROW WHEN (NEW.operation LIKE 'decision:transition:%:APPROVED')
+EXECUTE FUNCTION guard_test.invalidate_tenant();

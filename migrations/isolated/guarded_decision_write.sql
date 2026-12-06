@@ -47,6 +47,9 @@ CREATE TABLE approval_intents (
     tenant_id text,
     decision_id text,
     review_ref text NOT NULL,
+    actor_id text NOT NULL,
+    request_key text NOT NULL,
+    request_hash text NOT NULL,
     transaction_id xid8 NOT NULL DEFAULT pg_current_xact_id(),
     PRIMARY KEY (tenant_id, decision_id),
     FOREIGN KEY (tenant_id, decision_id, review_ref) REFERENCES reviews
@@ -206,6 +209,9 @@ DECLARE
     approval_ref text;
     authority_revision bigint;
 BEGIN
+    IF NEW.tenant_id IS DISTINCT FROM nullif(current_setting('decision_assurance.tenant_id', true), '') THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'DA_GUARD_TENANT_MISMATCH';
+    END IF;
     IF NOT EXISTS (SELECT FROM bound_cases WHERE tenant_id = NEW.tenant_id AND decision_id = NEW.decision_id) THEN
         RETURN NULL;
     END IF;

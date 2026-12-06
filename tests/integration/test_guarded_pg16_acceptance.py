@@ -8,7 +8,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from decision_assurance.api.app import create_app
+from decision_assurance.audit import payload_hash
 from decision_assurance.identity import ActorKind, Identity, Role, StaticTokenAuthenticator
 from decision_assurance.persistence.postgresql import (
     PostgresConnectionProvider,
@@ -184,7 +185,9 @@ class Case:
         return result
 
 
-def prepare(pg, observer, lifetime=45, *, tenant=None, case_id=CASE):
+def prepare(
+    pg, observer, lifetime=45, *, tenant=None, case_id=CASE, verifier_id="independent-verifier"
+):
     repo = pg[2]
     tenant = tenant or TenantContext(f"tenant-{next(COUNT)}")
     identities = {
@@ -213,7 +216,7 @@ def prepare(pg, observer, lifetime=45, *, tenant=None, case_id=CASE):
         tenant,
         created.json(),
         "sha256:" + "c" * 64,
-        "independent-verifier",
+        verifier_id,
         [
             SourceVerification(body["evidence"][0]["id"], f"{case_id}-proof-1", start, end),
             SourceVerification(
@@ -243,7 +246,7 @@ def prepare(pg, observer, lifetime=45, *, tenant=None, case_id=CASE):
     return Case(client, tenant, case_id, ref, start, end)
 
 
-def state(observer, case, approved):
+def state(observer, case, approved, *, extra_cache_rows=0):
     t, c = case.tenant.tenant_id, case.id
     saved = observer.execute(
         """
@@ -258,7 +261,12 @@ def state(observer, case, approved):
     """,
         (t, c),
     ).fetchone()
-    assert saved == (("APPROVED", 1, 1, 1, 1) if approved else ("REVIEW", 0, 0, 0, 0))
+    expected = (
+        ("APPROVED", 1, 1, 1, 1 + extra_cache_rows)
+        if approved
+        else ("REVIEW", 0, 0, 0, extra_cache_rows)
+    )
+    assert saved == expected
     receipt = observer.execute(
         """
         SELECT checked_at, revision, review_ref, proofs FROM decision_assurance_guard.approval_receipts
@@ -559,3 +567,58 @@ def test_f4_5_lock_timeout_then_revoked(pg, observer):
     revoke_first(pg, observer, case, "case", timeout=True)
     rejected(case.approve(key="explicit-retry"), "DA_EVIDENCE_REVOKED")
     state(observer, case, False)
+
+
+def test_guard_rejects_missing_or_mismatched_tenant_at_commit(pg, observer):
+    for phase in ("tenant_missing", "tenant_mismatch"):
+        case = prepare(pg, observer)
+        tenant = case.tenant.tenant_id
+        observer.execute("INSERT INTO guard_test.controls VALUES (%s,%s,0)", (tenant, phase))
+        rejected(case.approve(), "DA_GUARD_TENANT_MISMATCH")
+        state(observer, case, False)
+        observer.execute(
+            "DELETE FROM guard_test.controls WHERE tenant_id=%s AND phase=%s", (tenant, phase)
+        )
+        assert case.approve().status_code == 200
+        state(observer, case, True)
+
+
+def test_guard_rejects_approval_by_source_verifier(pg, observer):
+    case = prepare(pg, observer, verifier_id="approver")
+    rejected(case.approve(), "DA_GUARD_APPROVER_IS_VERIFIER")
+    state(observer, case, False)
+
+
+def test_guard_requires_committed_receipt_for_replay(pg, observer):
+    case = prepare(pg, observer)
+    tenant = case.tenant.tenant_id
+    operation = f"decision:transition:{case.id}:APPROVED"
+    digest = payload_hash({"target": "APPROVED", "review_ref": case.ref})
+    # A legacy cache row is not a guarded approval receipt.
+    pg[2].store_idempotency(case.tenant, "approver", operation, "cache-only", digest, 200, {})
+    rejected(case.approve(key="cache-only"), "DA_GUARD_REPLAY_UNPROVEN")
+    state(observer, case, False, extra_cache_rows=1)
+
+    approved = case.approve()
+    assert approved.status_code == 200
+    receipt = state(observer, case, True, extra_cache_rows=1)
+    observer.execute(
+        "UPDATE idempotency SET response_json='{}' WHERE tenant_id=%s AND operation=%s AND idempotency_key='approve'",
+        (tenant, operation),
+    )
+    assert case.approve().json() == approved.json()
+    assert state(observer, case, True, extra_cache_rows=1) == receipt
+    rejected(case.approve(key="cache-only"), "DA_GUARD_REPLAY_UNPROVEN")
+    mismatch = replace(case, ref="0" * 32).approve()
+    rejected(mismatch, "IDEMPOTENCY_KEY_REUSED")
+
+
+def test_guard_rejects_foreign_review_reference(pg, observer):
+    first = prepare(pg, observer)
+    second = prepare(pg, observer)
+    assert first.id == second.id and first.tenant != second.tenant
+    rejected(replace(first, ref=second.ref).approve(), "DA_GUARD_REVIEW_CHANGED")
+    state(observer, first, False)
+    state(observer, second, False)
+    assert second.approve().status_code == 200
+    state(observer, second, True)
