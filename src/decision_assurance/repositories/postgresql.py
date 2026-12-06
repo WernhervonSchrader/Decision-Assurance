@@ -96,34 +96,55 @@ class PostgresDecisionRepository:
     ) -> None:
         decision_id = str(document["decision_id"])
         with self._connections.tenant_connection(tenant) as connection:
+            self._lock_decision(connection, tenant, decision_id)
+            self._write_result(
+                connection, tenant, document, report, events, idempotency, expected_document
+            )
+
+    @staticmethod
+    def _lock_decision(
+        connection: Connection[dict[str, Any]], tenant: TenantContext, decision_id: str
+    ) -> None:
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"{tenant.tenant_id}\x1f{decision_id}",),
+        )
+
+    def _write_result(
+        self,
+        connection: Connection[dict[str, Any]],
+        tenant: TenantContext,
+        document: dict[str, Any],
+        report: dict[str, Any] | None,
+        events: list[dict[str, Any]],
+        idempotency: IdempotencyWrite | None,
+        expected_document: dict[str, Any],
+    ) -> None:
+        decision_id = str(document["decision_id"])
+        cursor = connection.execute(
+            """
+            UPDATE decisions
+            SET document_json = %s, updated_at = CURRENT_TIMESTAMP
+            WHERE tenant_id = %s AND decision_id = %s AND document_json = %s
+            """,
+            (Jsonb(document), tenant.tenant_id, decision_id, Jsonb(expected_document)),
+        )
+        if cursor.rowcount != 1:
+            raise DecisionWriteConflict("DECISION_DOCUMENT_CHANGED")
+        if report is not None:
             connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"{tenant.tenant_id}\x1f{decision_id}",),
-            )
-            cursor = connection.execute(
                 """
-                UPDATE decisions
-                SET document_json = %s, updated_at = CURRENT_TIMESTAMP
-                WHERE tenant_id = %s AND decision_id = %s AND document_json = %s
+                INSERT INTO reports (tenant_id, decision_id, report_json)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (tenant_id, decision_id) DO UPDATE
+                SET report_json = excluded.report_json, created_at = CURRENT_TIMESTAMP
                 """,
-                (Jsonb(document), tenant.tenant_id, decision_id, Jsonb(expected_document)),
+                (tenant.tenant_id, decision_id, Jsonb(report)),
             )
-            if cursor.rowcount != 1:
-                raise DecisionWriteConflict("DECISION_DOCUMENT_CHANGED")
-            if report is not None:
-                connection.execute(
-                    """
-                    INSERT INTO reports (tenant_id, decision_id, report_json)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (tenant_id, decision_id) DO UPDATE
-                    SET report_json = excluded.report_json, created_at = CURRENT_TIMESTAMP
-                    """,
-                    (tenant.tenant_id, decision_id, Jsonb(report)),
-                )
-            for event in events:
-                self._insert_audit(connection, tenant, decision_id, event)
-            if idempotency:
-                self._insert_idempotency(connection, tenant, idempotency)
+        for event in events:
+            self._insert_audit(connection, tenant, decision_id, event)
+        if idempotency:
+            self._insert_idempotency(connection, tenant, idempotency)
 
     @staticmethod
     def _insert_audit(

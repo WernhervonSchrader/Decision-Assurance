@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import secrets
 import sqlite3
 from datetime import datetime, timezone
@@ -144,12 +145,20 @@ async def create_decision(
 
 @router.get("/{decision_id}")
 def get_decision(
-    request: Request, decision_id: str, identity: Identity = Depends(get_identity)
+    request: Request,
+    response: Response,
+    decision_id: str,
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
     require(request, identity, Permission.DECISION_READ)
     document = _repository(request).get_decision(identity.tenant, decision_id)
     if document is None:
         raise ApiError(404, "NOT_FOUND")
+    review_reference = getattr(_repository(request), "review_reference", None)
+    if review_reference is not None and document["status"] == "REVIEW":
+        reference = review_reference(identity.tenant, document)
+        if reference is not None:
+            response.headers["X-DA-Review-Ref"] = reference
     return document
 
 
@@ -213,6 +222,12 @@ def transition(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     key = require_idempotency_key(idempotency_key)
+    guarded_save = getattr(_repository(request), "save_guarded_approval", None)
+    review_ref = request.headers.get("X-DA-Review-Ref")
+    if review_ref is not None and (
+        transition_request.target != "APPROVED" or not re.fullmatch(r"[a-f0-9]{32}", review_ref)
+    ):
+        raise ApiError(422, "INVALID_REQUEST")
     if transition_request.target == "APPROVED":
         require(request, identity, Permission.DECISION_APPROVE)
     elif transition_request.target == "BLOCKED":
@@ -238,7 +253,10 @@ def transition(
         raise ApiError(403, "FORBIDDEN", {"reason_code": "HUMAN_APPROVER_REQUIRED"})
     expected_document = copy.deepcopy(document)
     operation = f"decision:transition:{decision_id}:{transition_request.target}"
-    digest, replay = _operation(request, identity, key, operation, transition_request.model_dump())
+    transition_data = transition_request.model_dump()
+    if review_ref is not None:
+        transition_data["review_ref"] = review_ref
+    digest, replay = _operation(request, identity, key, operation, transition_data)
     if replay:
         response.status_code = replay[0]
         return replay[1]
@@ -298,14 +316,27 @@ def transition(
             "actor": event["actor"],
         }
     )
-    _repository(request).save_result(
-        identity.tenant,
-        updated,
-        None,
-        [event],
-        _idempotency_write(identity, key, operation, digest, 200, updated),
-        expected_document=expected_document,
-    )
+    idempotency = _idempotency_write(identity, key, operation, digest, 200, updated)
+    if review_ref is not None:
+        if guarded_save is None:
+            raise ApiError(422, "INVALID_REQUEST")
+        guarded_save(
+            identity.tenant,
+            updated,
+            [event],
+            idempotency,
+            review_ref=review_ref,
+            expected_document=expected_document,
+        )
+    else:
+        _repository(request).save_result(
+            identity.tenant,
+            updated,
+            None,
+            [event],
+            idempotency,
+            expected_document=expected_document,
+        )
     if is_approval_action and request.app.state.metrics is not None:
         request.app.state.metrics.increment(
             "pilot_approval_total", labels={"status": transition_request.target.lower()}
