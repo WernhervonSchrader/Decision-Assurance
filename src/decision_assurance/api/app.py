@@ -21,7 +21,11 @@ from ..observability.metrics import AssuranceOutcomeCollector
 from ..production.contracts import BuildMetadata
 from ..production.ports import MetricsPort, StructuredLoggerPort
 from ..provenance.evidence import EvidenceRegistry
-from ..repositories.protocols import DecisionRepository, DecisionWriteConflict
+from ..repositories.protocols import (
+    DecisionRepository,
+    DecisionWriteConflict,
+    GuardedDecisionConflict,
+)
 from ..security_events import NullSecurityEventSink, SecurityEventSink
 from ..web_research.orchestrator import ResearchOrchestrator
 from ..web_research.ports import ResearchRepositoryPort
@@ -142,6 +146,12 @@ def create_app(
         return _error_response(
             request, 409, "CONFLICT", {"reason_code": "DECISION_DOCUMENT_CHANGED"}
         )
+
+    @app.exception_handler(GuardedDecisionConflict)
+    async def guarded_conflict_handler(
+        request: Request, error: GuardedDecisionConflict
+    ) -> JSONResponse:
+        return _error_response(request, 409, "CONFLICT", {"reason_code": str(error)})
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
